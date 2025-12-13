@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pyo
+*.np
+results/
+vector_db/
+draft.py
