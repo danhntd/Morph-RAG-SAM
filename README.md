@@ -68,9 +68,6 @@ You need to download the pretrained weights for the segmentation model being use
 mkdir models
 # Download medsam_vit_h.pth and place it in the models directory
 ```
-
-*(Note: If the script uses a simplified MedSAM2D loader, you might skip the explicit SAM2 clone, but the model weights are always necessary.)*
-
 ---
 
 ## 💻 Running the Pipeline
