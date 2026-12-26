@@ -12,3 +12,6 @@ fvcore
 hydra-core
 matplotlib
 gdown
+scipy
+tqdm
+albumentations

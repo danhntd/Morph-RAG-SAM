@@ -8,9 +8,9 @@ from sklearn.covariance import LedoitWolf
 import faiss
 
 # --- Data Loaders ---
-from data_loader_ham10000 import load_ham10000_data
-from data_loader_icsc2018 import load_isic2018_data
-from data_loader_ph2 import load_ph2_data
+from data_loader.data_loader_ham10000 import load_ham10000_data
+from data_loader.data_loader_icsc2018 import load_isic2018_data
+from data_loader.data_loader_ph2 import load_ph2_data
 
 # --- Model Loaders ---
 from model_loader import DinoV2Loader, SAMMed2DLoader
@@ -18,6 +18,7 @@ from model_loader import DinoV2Loader, SAMMed2DLoader
 # --- Utility Functions ---
 from utils import (
     generate_prompts_from_mask, 
+    generate_consensus_prompt,
     get_or_create_faiss_index,
     segment_with_sam2, # Note: using segment_with_sam2 for MedSAM2D as per original script
     generate_med_sam_refinement_prompts_multiple_point
@@ -43,7 +44,7 @@ def load_dataset(dataset_name):
     else:
         raise ValueError(f"Unknown dataset: {dataset_name}. Choose from 'ham10000', 'isic2018', or 'ph2'.")
 
-def setup_paths(dataset_name):
+def setup_paths(dataset_name, top_k, num_positive_points):
     """Sets up dynamic paths based on the dataset."""
     vector_db_dir = f"./vector_db_{dataset_name.lower()}/"
     results_dir = f"./result_sam_med2d_{dataset_name.lower()}/"
@@ -54,7 +55,7 @@ def setup_paths(dataset_name):
 
     # Note: The specific RESULT_REFINED_DIR structure from the original script is simplified here.
     # If detailed subfolders are needed, uncomment and adjust the following lines.
-    results_refined_dir = os.path.join(results_dir, "refined_predictions_k_30_pointprompt_1_pointing")
+    results_refined_dir = os.path.join(results_dir, f"refined_predictions_k_{top_k}_pointprompt_{num_positive_points}")
     os.makedirs(results_refined_dir, exist_ok=True)
     
     faiss_index_path = os.path.join(vector_db_dir, "support_set.index")
@@ -63,9 +64,11 @@ def setup_paths(dataset_name):
     
     return faiss_index_path, features_path, ids_path, results_refined_dir
 
-def main(dataset_name):
+def main(dataset_name, top_k=40, consensus_k=5, num_positive_points=1):
     # 1. Setup paths and data
-    FAISS_INDEX_PATH, FEATURES_PATH, IDS_PATH, RESULTS_REFINED_DIR = setup_paths(dataset_name)
+    FAISS_INDEX_PATH, FEATURES_PATH, IDS_PATH, RESULTS_REFINED_DIR = setup_paths(
+        dataset_name, top_k, num_positive_points
+    )
     support_dataset, query_dataset = load_dataset(dataset_name)
 
     # 2. Setup models
@@ -95,6 +98,7 @@ def main(dataset_name):
 
     # 5. Process all query images
     all_initial_metrics = []
+    all_reranked_metrics = []
     all_refined_metrics = []
 
     print(f"\n--- Starting Evaluation on {len(query_dataset)} Query Images from {dataset_name} ---")
@@ -111,13 +115,14 @@ def main(dataset_name):
                 query_image=query_image_tensor,
                 dinov2_model=dinov2_model,
                 faiss_index=faiss_index,
-                device=DEVICE
+                device=DEVICE,
+                top_n=top_k
         )
         # print(f"Initial candidate indices: {initial_indices}")
 
-        # --- Coarse Segmentation (Initial Prompt) ---
-        coarse_prompt_sample = support_dataset[initial_indices[0]]
-        coarse_prompts = generate_prompts_from_mask(coarse_prompt_sample['mask'].numpy())
+        # --- Coarse Segmentation (Consensus Prompt) ---
+        consensus_samples = [support_dataset[idx] for idx in initial_indices[:consensus_k]]
+        coarse_prompts = generate_consensus_prompt(consensus_samples)
         coarse_predicted_mask = segment_with_sam2(
             sam_predictor=sam_predictor,
             original_query_image=original_query_image,
@@ -153,9 +158,14 @@ def main(dataset_name):
             prompts=initial_prompts
         )
 
+        # Evaluate the result of re-ranking alone (before refinement)
+        proxy_mask_resized = transforms.functional.resize(proxy_predicted_mask, [gt_h, gt_w])
+        all_reranked_metrics.append(calculate_all_metrics(proxy_mask_resized, query_ground_truth_mask))
+
         # --- Refinement Prompts and Final Segmentation ---
         refinement_prompts = generate_med_sam_refinement_prompts_multiple_point(
-                coarse_mask_np=proxy_predicted_mask.cpu().numpy()
+                coarse_mask_np=proxy_predicted_mask.cpu().numpy(),
+                num_positive_points=num_positive_points
         )
 
         final_predicted_mask = segment_with_sam2(
@@ -176,44 +186,21 @@ def main(dataset_name):
 
     # 6. Calculate and print average metrics
     if all_initial_metrics:
-        print_final_metrics(all_initial_metrics, all_refined_metrics, RESULTS_REFINED_DIR)
+        print("\n--- Overall Evaluation Complete ---")
+        print(f"dataset={dataset_name}, top_k={top_k}, consensus_k={consensus_k}, "
+              f"num_positive_points={num_positive_points}")
+        print_metrics(f"Initial Prediction (Consensus Prompt, top-{consensus_k})", all_initial_metrics)
+        print_metrics("After Hybrid Re-ranking (no refinement)", all_reranked_metrics)
+        print_metrics("Refined Prediction (Hybrid Re-ranking + Refinement)", all_refined_metrics)
     else:
         print("\nNo images in the query set were processed.")
 
-def print_final_metrics(initial_metrics, refined_metrics, results_dir):
-    """Calculates and prints the final average metrics."""
-    print(f"\n--- Overall Evaluation Complete ---")
-    
-    # Helper to calculate mean and std for a list of metric dicts
-    def get_stats(metrics_list, metric_key):
-        values = [m[metric_key] for m in metrics_list]
-        return np.mean(values), np.std(values)
-
-    # Initial Metrics
-    avg_initial_dsc, std_initial_dsc = get_stats(initial_metrics, 'dsc')
-    avg_initial_se, std_initial_se = get_stats(initial_metrics, 'se')
-    avg_initial_sp, std_initial_sp = get_stats(initial_metrics, 'sp')
-    avg_initial_acc, std_initial_acc = get_stats(initial_metrics, 'acc')
-    
-    print("\n--- Initial Prediction (Top Semantic Prompt) ---")
-    print(f"DSC: {avg_initial_dsc:.4f} ± {std_initial_dsc:.4f}")
-    print(f"SE:  {avg_initial_se:.4f} ± {std_initial_se:.4f}")
-    print(f"SP:  {avg_initial_sp:.4f} ± {std_initial_sp:.4f}")
-    print(f"ACC: {avg_initial_acc:.4f} ± {std_initial_acc:.4f}")
-
-    # Refined Metrics
-    avg_refined_dsc, std_refined_dsc = get_stats(refined_metrics, 'dsc')
-    avg_refined_se, std_refined_se = get_stats(refined_metrics, 'se')
-    avg_refined_sp, std_refined_sp = get_stats(refined_metrics, 'sp')
-    avg_refined_acc, std_refined_acc = get_stats(refined_metrics, 'acc')
-
-    print("\n--- Refined Prediction (Hybrid Reranking + Refinement) ---")
-    print(f"DSC: {avg_refined_dsc:.4f} ± {std_refined_dsc:.4f}")
-    print(f"SE:  {avg_refined_se:.4f} ± {std_refined_se:.4f}")
-    print(f"SP:  {avg_refined_sp:.4f} ± {std_refined_sp:.4f}")
-    print(f"ACC: {avg_refined_acc:.4f} ± {std_refined_acc:.4f}")
-
-    print(f"\nResults and vector databases are saved in dedicated folders for each dataset.")
+def print_metrics(title, metrics_list):
+    """Prints mean ± std of every metric over the query set."""
+    print(f"\n--- {title} ---")
+    for key in ('dsc', 'se', 'sp', 'acc'):
+        values = [m[key] for m in metrics_list]
+        print(f"{key.upper() + ':':<4} {np.mean(values):.4f} ± {np.std(values):.4f}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -229,5 +216,12 @@ if __name__ == "__main__":
              "Options: ham10000 (default), isic2018, ph2"
     )
     
+    parser.add_argument('--top_k', type=int, default=40,
+                        help="Number of support images retrieved for re-ranking (paper: 20, 30, 40).")
+    parser.add_argument('--consensus_k', type=int, default=5,
+                        help="Number of top retrieved masks fused into the consensus prompt.")
+    parser.add_argument('--num_positive_points', type=int, default=1,
+                        help="Number of positive points in the refinement prompt (paper: 1, 3, 5).")
+    
     args = parser.parse_args()
-    main(args.dataset)
+    main(args.dataset, args.top_k, args.consensus_k, args.num_positive_points)

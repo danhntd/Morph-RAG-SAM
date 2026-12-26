@@ -1,69 +1,55 @@
 import os
+import sys
+
 import torch
-from segment_anything_2.sam2.build_sam import build_sam2, build_sam2_video_predictor
-from sam2.sam2_image_predictor import SAM2ImagePredictor
 from argparse import Namespace
 
-from segment_anything import sam_model_registry
-from MedSAM.segment_anything.predictor import SamPredictor
-# from SAM_Med2D.segment_anything import sam_model_registry
-# from SAM_Med2D.segment_anything.predictor_sammed import SammedPredictor
-
-args = Namespace()
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-args.image_size = 256
-args.encoder_adapter = True
-args.sam_checkpoint = "sam-med2d_b.pth"
 
-config_path = 'sam2_hiera_b+.yaml'
-checkpoint_filename = 'segment_anything_2/sam2_hiera_base_plus.pt'
+# Local clone of https://github.com/OpenGVLab/SAM-Med2D and its checkpoint (see README).
+SAM_MED2D_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "SAM_Med2D")
+SAM_MED2D_CHECKPOINT = "sam-med2d_b.pth"
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+def _import_sam_med2d():
+    """
+    Imports SAM-Med2D's own `segment_anything` package.
+
+    SAM-Med2D is not pip-installable and refers to itself as `segment_anything`, so its
+    folder has to be on sys.path while importing. It is removed again afterwards because
+    the folder also contains a `utils.py` that would clash with ours.
+    """
+    if not os.path.isdir(os.path.join(SAM_MED2D_DIR, "segment_anything")):
+        raise FileNotFoundError(
+            f"SAM-Med2D not found at {SAM_MED2D_DIR}. Clone it with:\n"
+            "  git clone https://github.com/OpenGVLab/SAM-Med2D.git SAM_Med2D"
+        )
+    sys.path.insert(0, SAM_MED2D_DIR)
+    try:
+        from segment_anything import sam_model_registry
+        from segment_anything.predictor_sammed import SammedPredictor
+    finally:
+        sys.path.remove(SAM_MED2D_DIR)
+    return sam_model_registry, SammedPredictor
+
 
 class DinoV2Loader():
   def __init__(self):
     self.dinov2_model = torch.hub.load('facebookresearch/dinov2', 'dinov2_vits14').to(device)
     print("DINOv2 model loaded.")
 
-class MedSAMLoader():
-  def __init__(self):
-    self.med_sam_model = sam_model_registry["vit_b"](checkpoint="medsam_vit_b.pth").to(device)
-    self.med_sam_predictor = SamPredictor(self.med_sam_model)
-    print("MedSAM model loaded.")
 
 class SAMMed2DLoader():
-  def __init__(self):
-    self.sam_med2d_model = sam_model_registry["vit_b"](args).to(device)
+  def __init__(self, checkpoint=SAM_MED2D_CHECKPOINT):
+    sam_model_registry, SammedPredictor = _import_sam_med2d()
+
+    # Build without a checkpoint and load the weights here: SAM-Med2D calls torch.load
+    # without weights_only=False, which fails on this checkpoint from PyTorch 2.6 on.
+    args = Namespace(image_size=256, encoder_adapter=True, sam_checkpoint=None)
+    self.sam_med2d_model = sam_model_registry["vit_b"](args)
+    state_dict = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    self.sam_med2d_model.load_state_dict(state_dict["model"])
+    self.sam_med2d_model.to(device).eval()
+
     self.sam_med2d_predictor = SammedPredictor(self.sam_med2d_model)
-
-class PlaceholderSAM2:
-    def __init__(self):
-      self.sam2_model = build_sam2(config_file=config_path, ckpt_path=checkpoint_filename).to(device)
-      self.sam2_predictor = SAM2ImagePredictor(self.sam2_model)
-      self.sam2_predictor_video = build_sam2_video_predictor(
-          config_file=config_path,
-          ckpt_path=checkpoint_filename,
-          device=device
-      )
-      self.sam2_model.eval()
-      print("SAM2 model loaded.")
-
-      # self.sam2_model.eval()
-    #   finally:
-    #     os.chdir(original_cwd)
-
-    def load_config_model(self):
-      with open(config_path, 'r') as cfg_file:
-        model_cfg = yaml.safe_load(cfg_file)
-      return model_cfg
-
-    def predict(self, image, points=None, boxes=None, memory_features=None):
-        print(f"SAM2 received image of shape: {image.shape}")
-        if points is not None:
-            print(f"  with point prompts: {points}")
-        if boxes is not None:
-            print(f"  with box prompts: {boxes.tolist()}")
-        if memory_features is not None:
-            print(f"  with {len(memory_features)} items in memory bank.")
-        # In a real implementation, this would return a segmentation mask tensor
-        return torch.zeros(image.shape[2:]) # Return a blank mask
+    print("SAM-Med2D model loaded.")

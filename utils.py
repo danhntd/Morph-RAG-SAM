@@ -119,6 +119,50 @@ def generate_prompts_from_mask(mask_np):
     
     return prompts
 
+def generate_consensus_prompt(top_k_samples):
+    """
+    Generates a single "consensus" prompt dictionary from a list of top-k support samples.
+    """
+    all_points = []
+    all_boxes = []
+
+    for sample in top_k_samples:
+        mask_np = sample['mask'].numpy()
+        if mask_np.ndim == 3:
+            mask_np = np.squeeze(mask_np, axis=0)
+
+        if mask_np.max() == 0:
+            continue
+
+        mask_uint8 = (mask_np * 255).astype(np.uint8)
+        contours, _ = cv2.findContours(mask_uint8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        if not contours:
+            continue
+
+        largest_contour = max(contours, key=cv2.contourArea)
+        x, y, w, h = cv2.boundingRect(largest_contour)
+        all_boxes.append([x, y, x + w, y + h])
+        
+        dist_transform = cv2.distanceTransform(mask_uint8, cv2.DIST_L2, 5)
+        _, _, _, max_loc = cv2.minMaxLoc(dist_transform)
+        all_points.append(max_loc)
+
+    prompts = {}
+    if all_points:
+        consensus_point = np.mean(all_points, axis=0, dtype=int)
+        prompts['point_coords'] = np.array([consensus_point])
+        prompts['point_labels'] = np.ones(1)
+
+    if all_boxes:
+        all_boxes_np = np.array(all_boxes)
+        min_coords = np.min(all_boxes_np[:, :2], axis=0)
+        max_coords = np.max(all_boxes_np[:, 2:], axis=0)
+        consensus_box = np.concatenate([min_coords, max_coords]).reshape(1, 4)
+        prompts['box'] = consensus_box
+        
+    return prompts
+
 def generate_hybrid_refinement_prompts(coarse_mask_np, initial_prompts, num_positive_points=10, num_negative_points=1):
     """
     Generates hybrid prompts to refine a coarse mask, addressing both under- and over-segmentation.
@@ -357,29 +401,6 @@ def segment_with_sam2(sam_predictor, original_query_image, prompts):
     
     best_mask_idx = np.argmax(iou_predictions)
     predicted_mask = torch.from_numpy(masks[best_mask_idx]).unsqueeze(0)
-    
-    return predicted_mask
-
-@torch.no_grad()
-def segment_with_medsam(sam_predictor, original_query_image, prompts):
-    """Performs segmentation using the MedSAM Predictor."""
-    image_np = np.array(original_query_image)
-    
-    sam_predictor.set_image(image_np)
-    
-    if not prompts:
-        h, w, _ = image_np.shape
-        return torch.zeros((1, h, w), dtype=torch.bool)
-
-    masks, scores, _ = sam_predictor.predict(
-        point_coords=prompts.get('point_coords'),
-        point_labels=prompts.get('point_labels'),
-        box=prompts.get('box'),
-        multimask_output=False, # MedSAM typically works best with a single mask output
-    )
-    
-    # The output is a numpy array, convert it to a tensor
-    predicted_mask = torch.from_numpy(masks).unsqueeze(0)
     
     return predicted_mask
 

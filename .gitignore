@@ -5,3 +5,9 @@ __pycache__/
 results/
 vector_db/
 draft.py
+data/
+np/
+vector_db_*/
+result_sam_med2d_*/
+SAM_Med2D/
+*.pth

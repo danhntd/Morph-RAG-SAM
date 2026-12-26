@@ -3,7 +3,7 @@
 This repository is the official implementation of the paper entitled: **Morph-RAG-SAM: Few-Shot Medical Image Segmentation via Hybrid Semantic–Morphological Re-Ranking and Prompt-Guided Refinement**. <br>
 **Authors**: Lan-Phuong Nguyen Ngoc, Thanh-Danh Nguyen†, and Vinh-Tiep Nguyen.
 
-[[Paper]](https://doi.org/) [[Code]](https://github.com/danhntd/Morph-RAG-SAM) [[Project Page]](https://danhntd.github.io/projects.html)
+[[Paper]](https://danhntd.github.io/pdf/RIVF2025_MorphRAGSAM.pdf) [[Code]](https://github.com/danhntd/Morph-RAG-SAM) [[Project Page]](https://danhntd.github.io/projects.html)
 
 ---
 ## Updates
@@ -32,42 +32,51 @@ pip install -r requirements.txt
 
 ### 3. Data Preparation
 
-The project is designed to work with medical image datasets such as HAM10000, ISIC2018, or PH2.
+The project works with three skin lesion datasets: [HAM10000](https://doi.org/10.7910/DVN/DBW86T), [ISIC2018 Task 1](https://challenge.isic-archive.com/data/#2018), and PH2 (the version arranged as `trainx`/`trainy` folders). Create a `data` folder in the project root and arrange the files as follows:
 
-**Action Required:**
-
-1.  Create a root directory named `data` in the project folder:
-    ```bash
-    mkdir data
-    ```
-2.  Download the image files and ground truth masks for your desired datasets (e.g., HAM10000, ISIC2018, PH2).
-3.  Place the downloaded data inside the `data` folder according to the structure expected by the dataloaders (e.g., `data_loader_ham10000.py`).
-
-### 4. Clone and Prepare SAM/MedSAM Models
-
-This project relies on the SAM-Med2D model for segmentation. Since the original script also references SAM-related libraries (like `sam2.sam2_video_predictor`), we'll include steps for setting up the necessary model resources.
-
-**A. Clone the SAM/SAM2 Repository**
-
-Clone the required repository (assuming the project structure expects the model to be loaded from a specific path).
-
-```bash
-# Clone the SAM2 repository
-git clone [https://github.com/facebookresearch/sam.git](https://github.com/facebookresearch/sam.git) sam2_repo 
-# Or adjust the path/repo based on which specific SAM/SAM-Med2D implementation is used.
+```text
+data/
+├── HAM10000_images/                     # ISIC_xxxxxxx.jpg
+├── HAM10000_segmentations/              # ISIC_xxxxxxx_segmentation.png
+├── ISIC2018_Task1-2_Training_Input/     # ISIC_xxxxxxx.jpg
+├── ISIC2018_Task1_Training_GroundTruth/ # ISIC_xxxxxxx_segmentation.png
+├── ISIC2018_Task1-2_Test_Input/         # ISIC_xxxxxxx.jpg
+├── ISIC2018_Task1_Test_GroundTruth/     # ISIC_xxxxxxx_segmentation.png
+└── ph2_dataset/
+    ├── trainx/                          # IMDxxx.bmp (images)
+    └── trainy/                          # IMDxxx_lesion.bmp (masks)
 ```
 
-**B. Download Model Weights**
+An image without a matching mask file is given an empty mask without any warning, so check the file names if the scores look wrong. The first run resizes the images to 224 × 224 and caches them as `.npy` files.
 
-You need to download the pretrained weights for the segmentation model being used (`SAMMed2DLoader`).
+**Support and query sets.** The splits are fixed by sorted file name:
 
-* **Download:** Obtain the pre-trained weights for the MedSAM-H model (or your chosen variant) and save it in a designated model directory.
-* **Model Path:** Ensure your `model_loader.py` is configured to load the model from the correct path. A common practice is to create a `models` folder:
+| Dataset | Support | Query |
+| :--- | :--- | :--- |
+| HAM10000 | first 7,200 images | last 1,015 images |
+| ISIC2018 | 2,594 images (the full Task 1 training set) | 1,000 images (the official Task 1 test set) |
+| PH2 | first 100 images | remaining 100 images |
+
+> **Note on ISIC2018:** the paper describes this split as 1,594 support and 1,000 query images, both taken from the training set. The reported results were produced with the split in this code: 2,594 training images as support and the 1,000 official test images as query.
+
+### 4. SAM-Med2D
+
+Segmentation uses [SAM-Med2D](https://github.com/OpenGVLab/SAM-Med2D). Run both steps from the project root.
+
+**A. Clone the repository into a folder named `SAM_Med2D`** (with an underscore):
 
 ```bash
-mkdir models
-# Download medsam_vit_h.pth and place it in the models directory
+git clone https://github.com/OpenGVLab/SAM-Med2D.git SAM_Med2D
 ```
+
+**B. Download the checkpoint** `sam-med2d_b.pth` ([Google Drive](https://drive.google.com/file/d/1ARiB5RkSsWmAB_8mqWnwDF8ZKTtFwsjl/view?usp=drive_link), linked from the SAM-Med2D README) into the project root:
+
+```bash
+gdown 1ARiB5RkSsWmAB_8mqWnwDF8ZKTtFwsjl -O sam-med2d_b.pth
+```
+
+The DINOv2 ViT-S/14 feature extractor is downloaded automatically through `torch.hub` on the first run.
+
 ---
 
 ## 💻 Running the Pipeline
@@ -82,13 +91,33 @@ The `main.py` file executes the entire pipeline: feature extraction, FAISS index
 python main.py --dataset [DATASET_NAME]
 ```
 
+### Options
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--dataset` | `ham10000` | `ham10000`, `isic2018`, or `ph2`. |
+| `--top_k` | `40` | Number of support images retrieved for re-ranking. |
+| `--consensus_k` | `5` | Number of top retrieved masks fused into the consensus prompt (Stage 1). `1` uses only the most similar image. |
+| `--num_positive_points` | `1` | Number of positive points in the refinement prompt. |
+
 ### Examples
 
-| Dataset Name | Command | Description |
-| :--- | :--- | :--- |
-| **ham10000** (Default) | `python main.py` | Runs the pipeline using the HAM10000 dataset. |
-| **isic2018** | `python main.py --dataset isic2018` | Runs the pipeline using the ISIC2018 dataset. |
-| **ph2** | `python main.py --dataset ph2` | Runs the pipeline using the PH2 dataset. |
+```bash
+# Main experiment
+python main.py --dataset ham10000
+python main.py --dataset isic2018
+python main.py --dataset ph2
+
+# Ablation on the number of retrieved samples (Table II)
+for k in 20 30 40; do python main.py --dataset ph2 --top_k $k; done
+
+# Ablation on the number of positive points (Table III)
+for n in 1 3 5; do python main.py --dataset ph2 --num_positive_points $n; done
+```
+
+To reproduce the numbers in Table I, run with `--consensus_k 1`. On PH2 this gives a refined DSC of 0.8769 (paper: 0.8767), while the default `--consensus_k 5` gives 0.9024.
+
+Negative points are sampled at random without a fixed seed, so refined scores vary slightly between runs.
 
 ---
 
@@ -96,6 +125,5 @@ python main.py --dataset [DATASET_NAME]
 
 Upon completion, the script will:
 
-* Print the average performance metrics (DSC, SE, SP, ACC) for both the initial and refined segmentation stages.
-* Save the generated features and FAISS index in a dataset-specific folder (e.g., `./vector_db_ham10000/`).
-* Save the visualization results (original image, GT mask, predicted mask) in a dataset-specific results folder (e.g., `./result_sam_med2d_ham10000/`).
+* Print the mean and standard deviation of DSC, SE, SP, and ACC for three stages: the initial consensus prediction, the prediction after hybrid re-ranking, and the refined prediction.
+* Save the generated features and FAISS index in a dataset-specific folder (e.g., `./vector_db_ham10000/`), which later runs reuse. Delete this folder if you change the support images.
